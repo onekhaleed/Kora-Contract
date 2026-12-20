@@ -190,13 +190,6 @@ impl DisputeResolutionContract {
             return Err(DisputeResolutionError::DisputeWindowExpired);
         }
 
-        dispute.resolved = true;
-        dispute.upheld = upheld;
-        dispute.resolved_at = env.ledger().timestamp();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Dispute(invoice_id), &dispute);
-
         // All-or-nothing resolution: record the full split so downstream escrow
         // release accounting is consistent with the upheld flag.
         let split: (u32, u32) = if upheld {
@@ -204,6 +197,18 @@ impl DisputeResolutionContract {
         } else {
             (0, BPS_DENOMINATOR)
         };
+
+        // Issue #1320: the escrow transfer result must be checked. On failure we
+        // return the contract error and leave the dispute in its previous state,
+        // so no state write or resolved event happens unless the payout succeeded.
+        Self::transfer_escrow(&env, invoice_id, &split)?;
+
+        dispute.resolved = true;
+        dispute.upheld = upheld;
+        dispute.resolved_at = env.ledger().timestamp();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Dispute(invoice_id), &dispute);
         env.storage()
             .persistent()
             .set(&DataKey::DisputeSplit(invoice_id), &split);
@@ -254,6 +259,10 @@ impl DisputeResolutionContract {
         if env.ledger().timestamp() > dispute.opened_at + DISPUTE_WINDOW_SECS {
             return Err(DisputeResolutionError::DisputeWindowExpired);
         }
+
+        // Issue #1320: perform the escrow transfer before mutating state so a
+        // failed payout leaves the dispute untouched and emits no event.
+        Self::transfer_escrow(&env, invoice_id, &(challenger_bps, payer_bps))?;
 
         dispute.resolved = true;
         // A split is "upheld" for the challenger only when they receive the
@@ -327,6 +336,29 @@ impl DisputeResolutionContract {
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /// Release escrow funds according to the resolved split.
+    ///
+    /// The escrow transfer `Result` is propagated so callers abort (and leave
+    /// dispute state untouched) when the payout fails. The transfer error is
+    /// mapped onto the existing error enum rather than adding a new variant.
+    fn transfer_escrow(
+        env: &Env,
+        invoice_id: u64,
+        split: &(u32, u32),
+    ) -> Result<(), DisputeResolutionError> {
+        let escrow: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Escrow)
+            .ok_or(DisputeResolutionError::NotInitialized)?;
+        let escrow_client = kora_escrow::EscrowContractClient::new(env, &escrow);
+        escrow_client
+            .try_release_funds(&invoice_id, &split.0, &split.1)
+            .map_err(|_| DisputeResolutionError::InvalidAmount)?
+            .map_err(|_| DisputeResolutionError::InvalidAmount)?;
+        Ok(())
+    }
 
     fn require_admin(env: &Env, caller: &Address) -> Result<(), DisputeResolutionError> {
         let admin: Address = env
@@ -650,5 +682,79 @@ mod tests {
             result.unwrap_err().unwrap(),
             DisputeResolutionError::DisputeNotFound,
         );
+    }
+
+    // ── Escrow transfer failure (Issue #1320) ─────────────────────────────────
+
+    /// A failing escrow transfer must surface the transfer error and leave the
+    /// dispute in its previous (open) state, with no resolved event emitted.
+    #[test]
+    fn test_resolve_transfer_failure_leaves_state_unchanged() {
+        let (env, admin, _ac, client) = setup();
+        let challenger = Address::generate(&env);
+        client.open_dispute(&challenger, &50u64);
+
+        // Stub the escrow contract so its release call always fails.
+        let escrow_id = env.register_contract(None, FailingEscrow);
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&DataKey::Escrow, &escrow_id);
+        });
+
+        let before = client.get_dispute(&50u64).unwrap();
+        let result = client.try_resolve_dispute(&admin, &50u64, &true);
+        assert!(result.is_err(), "failed transfer must not resolve the dispute");
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            DisputeResolutionError::InvalidAmount,
+            "transfer failure must reuse the existing transfer error code"
+        );
+
+        let after = client.get_dispute(&50u64).unwrap();
+        assert!(!after.resolved, "dispute must remain unresolved after failed transfer");
+        assert!(!after.upheld, "upheld flag must be unchanged after failed transfer");
+        assert_eq!(after.resolved_at, before.resolved_at);
+        assert!(client.get_dispute_split(&50u64).is_none());
+        assert!(client.has_open_dispute(&50u64));
+    }
+
+    /// Same guarantee for the split resolution path.
+    #[test]
+    fn test_resolve_split_transfer_failure_leaves_state_unchanged() {
+        let (env, admin, _ac, client) = setup();
+        let challenger = Address::generate(&env);
+        client.open_dispute(&challenger, &51u64);
+
+        let escrow_id = env.register_contract(None, FailingEscrow);
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&DataKey::Escrow, &escrow_id);
+        });
+
+        let result = client.try_resolve_dispute_split(&admin, &51u64, &6_000u32, &4_000u32);
+        assert!(result.is_err(), "failed transfer must not resolve the dispute");
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            DisputeResolutionError::InvalidAmount,
+        );
+
+        let after = client.get_dispute(&51u64).unwrap();
+        assert!(!after.resolved);
+        assert!(client.get_dispute_split(&51u64).is_none());
+        assert!(client.has_open_dispute(&51u64));
+    }
+
+    /// Minimal escrow stub whose release call always fails.
+    #[contract]
+    pub struct FailingEscrow;
+
+    #[contractimpl]
+    impl FailingEscrow {
+        pub fn release_funds(
+            _env: Env,
+            _invoice_id: u64,
+            _challenger_bps: u32,
+            _payer_bps: u32,
+        ) -> Result<(), u32> {
+            Err(1)
+        }
     }
 }

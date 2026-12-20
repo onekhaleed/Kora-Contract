@@ -3146,6 +3146,31 @@ mod tests {
     }
 
     #[test]
+    fn test_list_invoice_zero_price_does_not_create_listing() {
+        let t = deploy();
+        let _id = mint_invoice(&t);
+        let deadline = t.env.ledger().timestamp() + 86_400;
+        let result =
+            t.mp.try_list_invoice(&t.seller, &1u64, &0i128, &10_000i128, &t.token, &deadline, &None);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().unwrap(), KoraError::InvalidAmount);
+        // No listing should have been persisted for the rejected zero-price attempt.
+        assert_eq!(
+            t.mp.try_get_listing(&1u64).unwrap_err().unwrap(),
+            KoraError::ListingNotFound
+        );
+    }
+
+    #[test]
+    fn test_list_invoice_valid_non_zero_price_still_succeeds() {
+        let t = deploy();
+        let id = list_one(&t);
+        let listing = t.mp.get_listing(&id);
+        assert!(listing.asking_price > 0);
+        assert!(listing.is_active);
+    }
+
+    #[test]
     fn test_list_invoice_zero_face_value_rejected() {
         let t = deploy();
         let _id = mint_invoice(&t);

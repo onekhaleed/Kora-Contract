@@ -309,20 +309,22 @@ impl FractionalizerContract {
         // redeem shrinks both sides proportionally, so later redeemers get
         // the same per-share value as earlier ones (no dilution).
         // holder_payout = holder_shares * remaining_payout / outstanding_shares
-        let base_payout = (wrap.total_payout as u128)
-            .checked_mul(holder_shares as u128)
-            .and_then(|v| v.checked_div(wrap.outstanding_shares as u128))
-            .ok_or(FractionalizerError::ArithmeticOverflow)? as i128;
-
-        // Dust: integer division can leave up to a stroop unassigned; the last
-        // redeemer (whose shares equal all outstanding shares) takes the exact
-        // remainder so nothing is stranded.
+        //
+        // The integer division truncates, so the remainder is never assigned
+        // to an intermediate redeemer. It stays in `wrap.total_payout` and is
+        // therefore carried forward to the remaining redeemers; the last
+        // redeemer (whose shares equal all outstanding shares) takes the full
+        // remaining `total_payout`, so the sum of all payouts equals the
+        // settled payout exactly and no dust is stranded in the contract.
         let is_last = wrap.outstanding_shares == holder_shares;
         let payout = if is_last {
             // Last redeemer gets whatever is left (handles dust)
             wrap.total_payout
         } else {
-            base_payout
+            (wrap.total_payout as u128)
+                .checked_mul(holder_shares as u128)
+                .and_then(|v| v.checked_div(wrap.outstanding_shares as u128))
+                .ok_or(FractionalizerError::ArithmeticOverflow)? as i128
         };
 
         // Mark claimed and burn shares
@@ -954,6 +956,57 @@ mod tests {
         assert_eq!(p2, 3);
         // last gets remainder: 10 - 3 - 3 = 4
         assert_eq!(p3, 4);
+    }
+
+    #[test]
+    fn test_redeem_non_divisible_payout_sums_to_invoice_amount() {
+        let s = setup();
+        // 3 shares, payout = 100 → floor(100/3) = 33 each, last gets 34
+        seed_pool_and_position(&s, 7, 10_000_000_000);
+        s.client.wrap(&s.investor, &7u64, &3u64);
+
+        let b1 = Address::generate(&s.env);
+        let b2 = Address::generate(&s.env);
+        s.client
+            .transfer_shares(&s.investor, &s.investor, &7u64, &b1, &1u64);
+        s.client
+            .transfer_shares(&s.investor, &s.investor, &7u64, &b2, &1u64);
+
+        let payout: i128 = 100;
+        soroban_sdk::token::StellarAssetClient::new(&s.env, &s.token)
+            .mint(&s.frac_id, &payout);
+
+        s.env.as_contract(&s.frac_id, || {
+            let mut wrap: WrapRecord = s
+                .env
+                .storage()
+                .persistent()
+                .get(&DataKey::Wrap(7u64, s.investor.clone()))
+                .unwrap();
+            wrap.settled = true;
+            wrap.total_payout = payout;
+            s.env
+                .storage()
+                .persistent()
+                .set(&DataKey::Wrap(7u64, s.investor.clone()), &wrap);
+        });
+
+        let token_client = soroban_sdk::token::Client::new(&s.env, &s.token);
+
+        let p1 = s.client.redeem(&b1, &7u64, &s.investor);
+        let p2 = s.client.redeem(&b2, &7u64, &s.investor);
+        let p3 = s.client.redeem(&s.investor, &7u64, &s.investor);
+
+        assert_eq!(p1, 33);
+        assert_eq!(p2, 33);
+        assert_eq!(p3, 34);
+        // Total paid out equals the invoice amount exactly
+        assert_eq!(p1 + p2 + p3, payout);
+        // No dust left in the contract
+        assert_eq!(token_client.balance(&s.frac_id), 0);
+        assert_eq!(token_client.balance(&b1), 33);
+        assert_eq!(token_client.balance(&b2), 33);
+        assert_eq!(token_client.balance(&s.investor), 34);
     }
 
     #[test]

@@ -457,6 +457,9 @@ impl TreasuryContract {
     /// - `TreasuryError::TokenNotWhitelisted` — Token has not been whitelisted.
     /// - `TreasuryError::ArithmeticOverflow` — Running total would overflow.
     pub fn collect_fee(env: Env, token: Address, amount: i128) -> Result<(), TreasuryError> {
+        if amount < 0 {
+            return Err(TreasuryError::InvalidAmount);
+        }
         if amount <= 0 {
             return Err(TreasuryError::InvalidAmount);
         }
@@ -2970,5 +2973,26 @@ mod tests {
         let token = Address::generate(&env);
         let recipient = Address::generate(&env);
         assert!(client.try_withdraw(&admin, &token, &recipient, &0i128).is_err());
+    }
+
+    // ── deposit ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_deposit_negative_amount_rejected_and_balance_unchanged() {
+        let (env, admin, client) = setup();
+        let treasury = client.address.clone();
+        let token = deploy_token(&env, &admin, &treasury, 1_000);
+        client.whitelist_token(&admin, &token);
+
+        let balance_before = client.get_balance(&token);
+        let collected_before = client.get_collected(&token);
+
+        let result = client.try_collect_fee(&token, &-500i128);
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            TreasuryError::InvalidAmount
+        );
+        assert_eq!(client.get_balance(&token), balance_before);
+        assert_eq!(client.get_collected(&token), collected_before);
     }
 }
